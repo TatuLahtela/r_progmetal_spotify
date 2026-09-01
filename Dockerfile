@@ -1,61 +1,47 @@
-# Dockerfile for Django Album Catalog Application
-# Python 3.14 with uv package manager
+# Stage 1: build — compile Python extensions and install dependencies
+FROM python:3.14-slim AS builder
 
-FROM python:3.14-slim
-
-# Set environment variables
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
-
-# Create non-root user with home directory
-RUN groupadd -g 1001 appuser && \
-    useradd -r -u 1000 -g appuser -m -d /home/appuser appuser
-
-# Set work directory
-WORKDIR /app
-
-# Install system dependencies
 RUN apt-get update && apt-get install -y \
-    postgresql-client \
     build-essential \
     libpq-dev \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install uv package manager as root, then make it accessible to appuser
 ADD https://astral.sh/uv/install.sh /uv-installer.sh
-RUN sh /uv-installer.sh && rm /uv-installer.sh && \
-    cp -r /root/.local /home/appuser/.local && \
-    chown -R appuser:appuser /home/appuser/.local
+RUN sh /uv-installer.sh && rm /uv-installer.sh
+ENV PATH="/root/.local/bin:$PATH"
 
-# Ensure the installed binary is on the `PATH`
-ENV PATH="/home/appuser/.local/bin/:$PATH"
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-group dev --no-group ling
 
-# Copy dependency files
-COPY --chown=appuser:appuser pyproject.toml uv.lock ./
+# Stage 2: runtime — lean image with only what's needed to run
+FROM python:3.14-slim
 
-# Install Python dependencies using uv
-RUN uv sync --frozen && chown -R appuser:appuser /app/.venv
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
-# Add venv to PATH so python/django commands work directly
+# postgresql-client provides pg_isready (used in entrypoint) and libpq at runtime
+RUN apt-get update && apt-get install -y \
+    postgresql-client \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd -g 1001 appuser && \
+    useradd -r -u 1000 -g appuser -m -d /home/appuser appuser
+
+WORKDIR /app
+
+COPY --from=builder /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH"
 
-# Copy project files
 COPY --chown=appuser:appuser . .
 
-# Create directory for PostgreSQL socket (if needed)
-RUN mkdir -p /var/run/postgresql && chmod 777 /var/run/postgresql
+RUN mkdir -p /var/run/postgresql && chmod 777 /var/run/postgresql && \
+    chown -R appuser:appuser /app
 
-# Ensure app directory is owned by appuser
-RUN chown -R appuser:appuser /app
+COPY docker/entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
 
-# Switch to non-root user
 USER appuser
-
-# Expose port 8000 for Django development server
 EXPOSE 8000
-
-# Run migrations and start development server
-CMD ["python", "manage.py", "runserver", "0.0.0.0:8000"]
+ENTRYPOINT ["/entrypoint.sh"]

@@ -1,5 +1,5 @@
 # Makefile for Album Catalog Docker Development
-.PHONY: help up down restart build logs shell migrate test import clean
+.PHONY: help up down restart build logs shell migrate test import clean export-image sync-progmetal
 
 help: ## Show this help message
 	@echo "Album Catalog - Docker Commands"
@@ -73,6 +73,14 @@ status: ## Show status of all services
 
 prune: ## Remove unused Docker images and containers
 	docker system prune -f
+
+export-image: ## Build and export Docker image as .txz file for Synology DSM upload (amd64)
+	docker buildx build --platform linux/amd64 --load -t progmetal-web:latest .
+	docker save progmetal-web:latest | xz > progmetal-web.txz
+	@echo "Image exported to progmetal-web.txz — upload this file via Synology DSM Container Manager > Image > Add > From File"
+
+sync-progmetal: ## Sync recent prog metal releases to Spotify playlist (reads .env)
+	set -a && . ./.env && set +a && uv run python scripts/update_recent_playlist.py
 
 # Development workflow shortcuts
 dev: up migrate ## Start development environment and run migrations

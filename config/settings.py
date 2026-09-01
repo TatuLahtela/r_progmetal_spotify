@@ -30,7 +30,9 @@ SECRET_KEY = "django-insecure-di6=c$-123e+$g7f)db2dlo_%2*(ytff!%^bwe_h=afk&=(q-w
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
+
+CSRF_TRUSTED_ORIGINS = os.getenv("CSRF_TRUSTED_ORIGINS", "http://localhost:8000").split(",")
 
 
 # Application definition

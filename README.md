@@ -113,6 +113,61 @@ python -m pytest tests/test_google_sheets_service.py -v
 python -m pytest tests/ --cov=catalog --cov-report=html
 ```
 
+## Synology DSM Deployment
+
+You can run the app as a standalone container on a Synology NAS using DSM Container Manager.
+
+### 1. Build and export the image
+
+```bash
+make export-image
+```
+
+This produces `progmetal-web.txz` in the project root.
+
+### 2. Import the image into DSM
+
+In DSM Container Manager go to **Image → Add → Import From File** and select `progmetal-web.txz`.
+
+### 3. Set up PostgreSQL
+
+Create a PostgreSQL container first (or use an existing one). Note its host IP/hostname, port, database name, user, and password — you'll need these below.
+
+### 4. Create the container
+
+Create a new container from the imported image and set the following environment variables:
+
+| Variable | Description | Example |
+|---|---|---|
+| `DATABASE_URL` | Full PostgreSQL connection string | `postgresql://user:pass@192.168.1.10:5432/progmetal` |
+| `DB_HOST` | PostgreSQL host (used for startup readiness check) | `192.168.1.10` |
+| `DB_USER` | PostgreSQL user (used for startup readiness check) | `progmetal` |
+| `DB_PORT` | PostgreSQL port (optional, defaults to `5432`) | `5432` |
+| `ALLOWED_HOSTS` | Comma-separated list of hostnames/IPs the app is served from | `192.168.1.10,my-nas.local` |
+| `CSRF_TRUSTED_ORIGINS` | Comma-separated origins (scheme+host) allowed to make POST requests | `http://192.168.1.10:8000,http://my-nas.local:8000` |
+| `DJANGO_SETTINGS_MODULE` | Django settings module | `config.settings` |
+| `SPOTIFY_CLIENT_ID` | Spotify API client ID | `abc123...` |
+| `SPOTIFY_CLIENT_SECRET` | Spotify API client secret | `xyz789...` |
+
+Map container port `8000` to whatever host port you want (e.g. `8080 → 8000`).
+
+### 5. First boot
+
+On the first start the container will automatically:
+1. Wait until PostgreSQL is accepting connections
+2. Run `migrate` to create all database tables
+3. Start the Django server
+
+No manual migration step is needed. Subsequent restarts are safe — `migrate` is idempotent.
+
+### 6. Import data
+
+Once the container is running, open a shell in DSM Container Manager (or `docker exec`) and run:
+
+```bash
+python manage.py import_albums
+```
+
 ## Architecture
 
 - **Django 5.2.8** with Python 3.14
