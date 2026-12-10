@@ -9,6 +9,9 @@ configured time window (default: 4 weeks).
 Tracks belonging to albums outside the window are removed; tracks for
 recent albums not yet in the playlist are added.
 
+Albums whose "Genre / Subgenres" value matches any of the GENRE_FILTERS
+regular expressions (case-insensitive) are always excluded from the playlist.
+
 Environment variables:
     SPOTIFY_CLIENT_ID      (required)
     SPOTIFY_CLIENT_SECRET  (required)
@@ -18,6 +21,7 @@ Environment variables:
 Usage:
     python scripts/update_recent_playlist.py [options]
     python scripts/update_recent_playlist.py --weeks 2 --dry-run
+    python scripts/update_recent_playlist.py --exclude "deathcore" --exclude "^post-"
 """
 
 import argparse
@@ -40,6 +44,23 @@ PLAYLIST_MAPPINGS = [
         "playlist_id": "1QyhKJmUVuNz8k2vpgrxOD",
         "sheet_tab": "2026 Prog-metal",
     },
+    {
+        "playlist_id": "2dkMqosLaJYm4ZjFnhbGiV",
+        "sheet_tab": "2026 Prog-rock",
+    },
+]
+
+# Regular expressions matched (case-insensitive) against the sheet's
+# "Genre / Subgenres" column. Matching albums are never included in the playlist.
+GENRE_FILTERS = [
+    r"scream",  # Screamo
+    r"grindcore",
+    r"crust",
+    r"slam",
+    r"stoner",
+    r"punk",
+    r"brutal",
+    r"blackgaze",
 ]
 
 DEFAULT_WEEKS = 4
@@ -68,6 +89,13 @@ def parse_args() -> argparse.Namespace:
         help=f"Include albums released within N weeks (default: {DEFAULT_WEEKS})",
     )
     parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="REGEX",
+        help="Additional genre regex to filter out (repeatable, added to GENRE_FILTERS)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Show what would change without modifying the playlist",
@@ -89,7 +117,11 @@ def parse_args() -> argparse.Namespace:
 def _extract_url_from_cell(cell) -> Optional[str]:
     if cell.hyperlink:
         return cell.hyperlink.target
-    if cell.value and isinstance(cell.value, str) and cell.value.startswith("=HYPERLINK"):
+    if (
+        cell.value
+        and isinstance(cell.value, str)
+        and cell.value.startswith("=HYPERLINK")
+    ):
         match = re.search(r'=HYPERLINK\("([^"]+)"', cell.value)
         if match:
             return match.group(1)
@@ -146,7 +178,9 @@ def fetch_sheet_albums(xlsx_url: str, tab_name: str) -> list[dict]:
 
     if tab_name not in workbook.sheetnames:
         available = ", ".join(workbook.sheetnames)
-        raise SystemExit(f"Tab {tab_name!r} not found in workbook.\nAvailable tabs: {available}")
+        raise SystemExit(
+            f"Tab {tab_name!r} not found in workbook.\nAvailable tabs: {available}"
+        )
 
     worksheet = workbook[tab_name]
 
@@ -158,7 +192,9 @@ def fetch_sheet_albums(xlsx_url: str, tab_name: str) -> list[dict]:
             break
 
     if header_row is None:
-        raise SystemExit(f"Header row with 'Artist' column not found in tab {tab_name!r}")
+        raise SystemExit(
+            f"Header row with 'Artist' column not found in tab {tab_name!r}"
+        )
 
     # Build column index mapping
     col: dict[str, int] = {}
@@ -172,7 +208,9 @@ def fetch_sheet_albums(xlsx_url: str, tab_name: str) -> list[dict]:
 
     for required in ("Artist", "Album", "Spotify", "Release Date"):
         if required not in col:
-            raise SystemExit(f"Required column {required!r} missing from tab {tab_name!r}")
+            raise SystemExit(
+                f"Required column {required!r} missing from tab {tab_name!r}"
+            )
 
     # Extract year from tab name (e.g. "2026 Prog-metal" → 2026)
     year_match = re.match(r"^(\d{4})", tab_name)
@@ -204,12 +242,17 @@ def fetch_sheet_albums(xlsx_url: str, tab_name: str) -> list[dict]:
         release_date_val = worksheet.cell(row=row_idx, column=col["Release Date"]).value
         release_date = _parse_release_date(release_date_val, tab_year)
 
+        genre = None
+        if "Genre / Subgenres" in col:
+            genre = worksheet.cell(row=row_idx, column=col["Genre / Subgenres"]).value
+
         albums.append(
             {
                 "artist": str(artist).strip(),
                 "album": str(album_name).strip(),
                 "release_date": release_date,
                 "album_id": album_id,
+                "genre": str(genre).strip() if genre else "",
             }
         )
         row_idx += 1
@@ -249,6 +292,14 @@ def get_album_track_uris(sp: spotipy.Spotify, album_id: str) -> list[str]:
     return uris
 
 
+def _matching_filter(album: dict, filters: list[re.Pattern]) -> Optional[re.Pattern]:
+    """Return the first filter whose pattern matches the album's genre, if any."""
+    for pattern in filters:
+        if pattern.search(album["genre"]):
+            return pattern
+    return None
+
+
 def _chunks(lst: list, n: int):
     """Yield successive n-sized chunks from lst."""
     for i in range(0, len(lst), n):
@@ -266,6 +317,7 @@ def update_playlist(
     sheet_tab: str,
     sheets_url: str,
     cutoff_date: date,
+    filters: list[re.Pattern],
     dry_run: bool,
     verbose: bool,
 ) -> None:
@@ -281,10 +333,22 @@ def update_playlist(
         print(f"  (skipping {len(no_date)} albums with unparseable release date)")
 
     recent = [
-        a for a in all_albums
+        a
+        for a in all_albums
         if a["release_date"] is not None and a["release_date"] >= cutoff_date
     ]
     print(f"Recent albums (≥ cutoff) : {len(recent)}")
+
+    filtered = [(a, p) for a in recent if (p := _matching_filter(a, filters))]
+    if filtered:
+        print(f"  (excluding {len(filtered)} albums matching genre filters)")
+        if verbose:
+            for a, p in filtered:
+                print(
+                    f"    x {a['artist']} – {a['album']}  [{a['genre']}]  ~ /{p.pattern}/"
+                )
+        filtered_ids = {a["album_id"] for a, _ in filtered}
+        recent = [a for a in recent if a["album_id"] not in filtered_ids]
 
     recent_album_ids: set[str] = {a["album_id"] for a in recent}
 
@@ -319,11 +383,18 @@ def update_playlist(
             to_remove_uris.extend(uris)
             removed_album_ids.add(album_id)
 
-    to_add_album_ids = [a["album_id"] for a in recent if a["album_id"] not in playlist_album_ids]
+    # dict.fromkeys dedupes while preserving order (sheet may list one album twice)
+    to_add_album_ids = list(
+        dict.fromkeys(
+            a["album_id"] for a in recent if a["album_id"] not in playlist_album_ids
+        )
+    )
 
     # --- Print summary ---
     print()
-    print(f"Tracks to remove : {len(to_remove_uris)} (from {len(removed_album_ids)} albums)")
+    print(
+        f"Tracks to remove : {len(to_remove_uris)} (from {len(removed_album_ids)} albums)"
+    )
     if verbose and removed_album_ids:
         album_names: dict[str, str] = {}
         for track in current_tracks:
@@ -386,7 +457,9 @@ def main() -> None:
 
     client_id = os.getenv("SPOTIFY_CLIENT_ID", "")
     client_secret = os.getenv("SPOTIFY_CLIENT_SECRET", "")
-    redirect_uri = os.getenv("SPOTIFY_REDIRECT_URI", "http://127.0.0.1:9000/catalog/auth/callback")
+    redirect_uri = os.getenv(
+        "SPOTIFY_REDIRECT_URI", "http://127.0.0.1:9000/catalog/auth/callback"
+    )
     sheets_url = os.getenv("GOOGLE_SHEETS_XLSX_URL", DEFAULT_SHEETS_URL)
 
     if not client_id or not client_secret:
@@ -396,9 +469,16 @@ def main() -> None:
 
     cutoff_date = date.today() - timedelta(weeks=args.weeks)
 
+    try:
+        filters = [re.compile(p, re.IGNORECASE) for p in GENRE_FILTERS + args.exclude]
+    except re.error as e:
+        sys.exit(f"Error: invalid genre filter regex: {e}")
+
     print(f"Cutoff date : {cutoff_date}  ({args.weeks} weeks ago from {date.today()})")
     if args.dry_run:
         print("DRY RUN     : no changes will be made to any playlist")
+    if filters:
+        print(f"Genre filters: {', '.join(p.pattern for p in filters)}")
     print()
 
     # --- Connect to Spotify (single auth for all mappings) ---
@@ -421,6 +501,7 @@ def main() -> None:
             sheet_tab=mapping["sheet_tab"],
             sheets_url=sheets_url,
             cutoff_date=cutoff_date,
+            filters=filters,
             dry_run=args.dry_run,
             verbose=args.verbose,
         )
